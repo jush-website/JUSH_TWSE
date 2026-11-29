@@ -12,6 +12,7 @@
 // 與後端 get_raw_data() 的 cache_ttl 相同
 const TTL_MARKET_HOURS_MS = 30 * 60 * 1000;
 const TTL_OFF_HOURS_MS = 4 * 60 * 60 * 1000;
+const TTL_NO_CHIPS_MS = 20 * 60 * 1000;
 
 /**
  * 台股盤中時段（週一至週五 09:00–13:30，台北時間）。
@@ -32,14 +33,20 @@ export function isMarketHours(now = new Date()) {
 }
 
 /** 這份快取還能用嗎？ */
-export function isCacheFresh(updatedAt, now = new Date()) {
+export function isCacheFresh(updatedAt, now = new Date(), payload = null) {
   if (!updatedAt) return false;
   const t = new Date(updatedAt);
   if (Number.isNaN(t.getTime())) return false;
   const age = now.getTime() - t.getTime();
   // 時間戳在未來（時鐘偏差）就不要信
   if (age < 0) return false;
-  return age < (isMarketHours(now) ? TTL_MARKET_HOURS_MS : TTL_OFF_HOURS_MS);
+  let ttl = isMarketHours(now) ? TTL_MARKET_HOURS_MS : TTL_OFF_HOURS_MS;
+  // 籌碼兩份都空 = 寫入當時 FinMind 多半沒額度；與後端一樣只信 20 分鐘，
+  // 過了就回後端重抓（後端會改用證交所 / 櫃買的官方日報補）。
+  if (payload && !payload.chip_data?.length && !payload.margin_data?.length) {
+    ttl = Math.min(ttl, TTL_NO_CHIPS_MS);
+  }
+  return age < ttl;
 }
 
 /**

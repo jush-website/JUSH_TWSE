@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from src.backend.analyzer import StockAnalyzer
 from src.backend.data_fetcher import DataFetcher
+from src.backend.official_chips import OfficialChipSource
 from src.backend.ai_commentary import resolve_llm_config, attach_commentary, generate_stock_analysis_commentary, generate_integrated_analysis, generate_market_commentary, generate_capital_flow_commentary
 
 import math
@@ -58,6 +59,7 @@ def sanitize_data(data):
 # 初始化服務
 config.seed_cache()
 fetcher = DataFetcher()
+official_chips = OfficialChipSource()
 analyzer = StockAnalyzer(fetcher=fetcher)
 
 import json
@@ -267,6 +269,12 @@ async def background_strategies_sync():
                 except Exception as e:
                     print(f"[系統] 同步 institutional_flow 失敗: {e}")
                 
+                try:
+                    n = await loop.run_in_executor(None, official_chips.warm, 5)
+                    print(f"[系統] 官方籌碼日報快取補了 {n} 份")
+                except Exception as e:
+                    print(f"[系統] 官方籌碼日報快取失敗: {e}")
+
                 short_term_burst = await get_short_term_burst_recommendations(force=True)
                 await loop.run_in_executor(None, update_doc, 'short_term_burst', short_term_burst)
                 sync_status["stage2_done"] = True
@@ -1240,17 +1248,36 @@ async def get_raw_data(query: str):
                 return []
             except: return []
 
+        # 籌碼兩份先問 FinMind，沒回資料（匿名額度用完是常態）就改用證交所 / 櫃買
+        # 的全市場日報表（official_chips，每天每份只抓一次、存磁碟）。失敗原因寫進 log，
+        # 不再靜默吞掉，之後「籌碼又沒了」才查得到是哪一段斷掉。
         def get_chip():
             try:
                 df = fetcher.fm_loader.taiwan_stock_institutional_investors(stock_id=sid, start_date=d_chip)
-                return df.fillna(0).to_dict('records') if (df is not None and not df.empty) else []
-            except: return []
+                if df is not None and not df.empty:
+                    return df.fillna(0).to_dict('records')
+                print(f"[籌碼] FinMind 三大法人 {sid} 沒回資料，改用官方日報")
+            except Exception as e:
+                print(f"[籌碼] FinMind 三大法人 {sid} 失敗: {e}，改用官方日報")
+            try:
+                return official_chips.get_chip_rows(sid)
+            except Exception as e:
+                print(f"[籌碼] 官方三大法人 {sid} 也失敗: {e}")
+                return []
 
         def get_margin():
             try:
                 df = fetcher.fm_loader.taiwan_stock_margin_purchase_short_sale(stock_id=sid, start_date=d_margin)
-                return df.fillna(0).to_dict('records') if (df is not None and not df.empty) else []
-            except: return []
+                if df is not None and not df.empty:
+                    return df.fillna(0).to_dict('records')
+                print(f"[籌碼] FinMind 融資融券 {sid} 沒回資料，改用官方日報")
+            except Exception as e:
+                print(f"[籌碼] FinMind 融資融券 {sid} 失敗: {e}，改用官方日報")
+            try:
+                return official_chips.get_margin_rows(sid)
+            except Exception as e:
+                print(f"[籌碼] 官方融資融券 {sid} 也失敗: {e}")
+                return []
 
         def get_per():
             try:
@@ -1304,7 +1331,9 @@ async def get_raw_data(query: str):
             try:
                 df = fetcher.fm_loader.taiwan_stock_shareholding(stock_id=sid, start_date=d_chip)
                 return df.fillna(0).to_dict('records') if (df is not None and not df.empty) else []
-            except: return []
+            except Exception as e:
+                print(f"[籌碼] FinMind 外資持股 {sid} 失敗: {e}")
+                return []
 
         # ponytail: 每請求臨時開 8 條執行緒是 arena 碎片化主因之一，4 條夠用
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -1371,8 +1400,13 @@ async def get_raw_data(query: str):
                             and now_tw.strftime("%Y-%m-%d") not in config.TW_HOLIDAYS_2026
                         )
                         cache_ttl = timedelta(minutes=30) if is_market_hours else timedelta(hours=4)
+                        payload_cached = cache_content.get('payload') or {}
+                        # 籌碼兩份都是空的，多半是當時 FinMind 額度用完；這種快取只信
+                        # 20 分鐘，不然一次失敗會讓籌碼分析空白整整 4 小時。
+                        if not payload_cached.get('chip_data') and not payload_cached.get('margin_data'):
+                            cache_ttl = min(cache_ttl, timedelta(minutes=20))
                         if datetime.now(pytz.utc) - updated_time < cache_ttl:
-                            cached_data = cache_content.get('payload')
+                            cached_data = payload_cached
             except Exception as e:
                 print(f"[系統] Firebase cache read error: {e}")
                 
