@@ -307,8 +307,8 @@ const readRawDataCache = async (stockId) => {
   try {
     const content = await getDocumentCached('raw_data_cache', stockId);
     if (!content) return null;
-    if (!isCacheFresh(content.updated_at)) return null;
     const payload = content.payload;
+    if (!isCacheFresh(content.updated_at, new Date(), payload)) return null;
     // 沒有價格資料的 payload 分析不出東西，當成沒有快取
     if (!payload?.price_data?.length) return null;
     return payload;

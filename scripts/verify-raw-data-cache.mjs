@@ -49,6 +49,20 @@ for (const [label, updatedAt, now, want] of [
   t(label, got === want, got ? '可用' : '過期');
 }
 
+console.log('\n── 籌碼全空的快取只信 20 分鐘（逼它回後端走官方退路）──');
+{
+  const noChips = { price_data: [1], chip_data: [], margin_data: [] };
+  const withChips = { price_data: [1], chip_data: [{}], margin_data: [] };
+  for (const [label, payload, ago, want] of [
+    ['盤後、籌碼空、10 分鐘前', noChips, 10, true],
+    ['盤後、籌碼空、30 分鐘前', noChips, 30, false],
+    ['盤後、有籌碼、30 分鐘前', withChips, 30, true],
+  ]) {
+    const got = isCacheFresh(iso(new Date(offNow - ago * 60e3)), offNow, payload);
+    t(label, got === want, got ? '可用' : '過期');
+  }
+}
+
 console.log('\n── 代號辨識（只有代號查得動快取文件）──');
 for (const [q, want] of [
   ['2330', true], ['6488', true], ['00878', true], ['2330A', true],
